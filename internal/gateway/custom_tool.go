@@ -21,9 +21,12 @@ import (
 
 // customToolRefusal is an upstream turning a custom tool away: DeepSeek's
 // "Unsupported custom tool: 'exec'", or the type named unsupported — as
-// xAI names it, Rust's own wording, "unknown variant `custom`" (#3392). A
-// refusal of anything else about a tool doesn't match.
-var customToolRefusal = lazyre.New(`(?i)unsupported custom tool|custom tools? (?:is |are )?not (?:supported|allowed)|(?:unsupported|unknown|invalid) tool type[^\n{}]{0,20}?['"\x60]custom['"\x60]|tool type ['"\x60]custom['"\x60] (?:is )?(?:not supported|unsupported)|unknown variant[^\n{}]{0,20}?['"\x60]custom['"\x60]`)
+// xAI names it, Rust's own wording, "unknown variant `custom`" (#3392) —
+// or the format of one refused, as a DeepSeek relay puts it, "Custom
+// tools with a grammar format are not supported; only free-form text
+// custom tools are accepted." A refusal of anything else about a tool
+// doesn't match.
+var customToolRefusal = lazyre.New(`(?i)unsupported custom tool|custom tools? (?:is |are )?not (?:supported|allowed)|custom tools? with [^;.\n{}]{0,50}?format (?:is |are )?not (?:supported|allowed)|only free-form text custom tools are accepted|(?:unsupported|unknown|invalid) tool type[^\n{}]{0,20}?['"\x60]custom['"\x60]|tool type ['"\x60]custom['"\x60] (?:is )?(?:not supported|unsupported)|unknown variant[^\n{}]{0,20}?['"\x60]custom['"\x60]`)
 
 // customToolRefused is how unfit remembers model turning custom tools
 // away.

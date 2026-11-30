@@ -22,6 +22,17 @@ const deepSeekCustomRefusal = `{"error":{"message":"Unsupported custom tool: 'ex
 const customExecRequest = `{"model":%q,"stream":%t,"input":[{"role":"user","content":"Return ok."}],` +
 	`"tools":[{"type":"custom","name":"exec","description":"Execute source text.","format":{"type":"text"}}]}`
 
+// grammarCustomRefusal is ai.gov110.cn (a DeepSeek relay) turning a
+// grammar-format custom tool away: free-form text ones it accepts, the
+// lark grammar codex's apply_patch carries it does not.
+const grammarCustomRefusal = `{"error":{"message":"Custom tools with a grammar format are not supported; only free-form text custom tools are accepted. (parameter=tools)","type":"invalid_request_error","param":"tools"}}`
+
+// grammarPatchRequest is codex's apply_patch offered as a custom tool
+// with its lark grammar, as it goes to a model whose catalog entry has
+// apply_patch_tool_type "freeform".
+const grammarPatchRequest = `{"model":%q,"stream":false,"input":[{"role":"user","content":"Patch it."}],` +
+	`"tools":[{"type":"custom","name":"apply_patch","description":"Patch files","format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}}]}`
+
 // customUpstream is a Responses API that, like DeepSeek's, takes no custom
 // tool but apply_patch, and calls exec when it is offered as a function.
 type customUpstream struct {
@@ -155,6 +166,85 @@ func TestCustomToolTranslatedWhereRefused(t *testing.T) {
 	}
 }
 
+// ai.gov110.cn (a DeepSeek relay) takes free-form text custom tools but
+// turns codex's grammar-format apply_patch away with the grammar message.
+// The turn is translated on the same API: apply_patch is offered as a
+// function whose description carries the lark grammar as text, its call
+// comes back as the custom_tool_call codex runs, and the next turn goes
+// translated at once.
+func TestCustomToolGrammarTranslatedWhereRefused(t *testing.T) {
+	fresh(t)
+	noRests()
+	t.Cleanup(noRests)
+	var asked []map[string]any
+	var mu sync.Mutex
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var q map[string]any
+		json.Unmarshal(b, &q)
+		mu.Lock()
+		asked = append(asked, q)
+		mu.Unlock()
+		for _, t := range q["tools"].([]any) {
+			tm, _ := t.(map[string]any)
+			if tm["type"] == "custom" {
+				if fm, _ := tm["format"].(map[string]any); fm["type"] == "grammar" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(400)
+					io.WriteString(w, grammarCustomRefusal)
+					return
+				}
+			}
+		}
+		call := `{"type":"function_call","id":"fc_1","call_id":"call_1","name":"apply_patch","arguments":"{\"input\":\"*** Begin Patch\\n*** End Patch\"}","status":"completed"}`
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sse(
+			`data: {"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}`,
+			`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"apply_patch","arguments":""}}`,
+			`data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"input\":\"*** Begin Patch\\n*** End Patch\"}"}`,
+			`data: {"type":"response.output_item.done","output_index":0,"item":`+call+`}`,
+			`data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[`+call+`],"usage":{"input_tokens":9,"output_tokens":3}}}`))
+	}))
+	t.Cleanup(relay.Close)
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "k", Models: []string{"deepseek-flash"}, Responses: relay.URL + "/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	ask := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(fmt.Sprintf(grammarPatchRequest, "relay/deepseek-flash"))))
+		return rec
+	}
+	rec := ask()
+	if rec.Code != 200 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if len(asked) != 2 {
+		t.Fatalf("asked %d times", len(asked))
+	}
+	tool, _ := asked[1]["tools"].([]any)[0].(map[string]any)
+	if tool["type"] != "function" || tool["name"] != "apply_patch" {
+		t.Fatalf("asked again with %v", tool)
+	}
+	desc, _ := tool["description"].(string)
+	if !strings.Contains(desc, "start: /.+") {
+		t.Fatalf("grammar not in the function description: %q", desc)
+	}
+	var out struct{ Output []map[string]any }
+	json.Unmarshal(rec.Body.Bytes(), &out)
+	call := out.Output[len(out.Output)-1]
+	if call["type"] != "custom_tool_call" || call["name"] != "apply_patch" || call["input"] != "*** Begin Patch\n*** End Patch" {
+		t.Fatalf("codex got %v\n%s", call, rec.Body)
+	}
+	// the next turn goes translated at once
+	if rec = ask(); rec.Code != 200 || len(asked) != 3 {
+		t.Fatalf("next turn: %d, asked %d times: %s", rec.Code, len(asked), rec.Body)
+	}
+	if tool, _ := asked[2]["tools"].([]any)[0].(map[string]any); tool["type"] != "function" {
+		t.Fatalf("next turn offered %v", tool)
+	}
+}
+
 // In a routing group the refusing member answers translated, and the
 // next member isn't asked (#2656: the group gave the 400 back, its
 // healthy member never asked).
@@ -203,6 +293,9 @@ func TestCustomToolRefusalWordings(t *testing.T) {
 		`{"error":{"message":"DeepSeek: Unsupported custom tool: 'exec'. Only 'apply_patch' is supported.","type":"invalid_request_error"}}`,
 		`{"error":{"message":"Invalid tool type: 'custom'"}}`,
 		`{"error":{"message":"custom tools are not supported"}}`,
+		// a DeepSeek relay (ai.gov110.cn) refusing a grammar-format custom
+		// tool: the format named between "Custom tools" and "not supported"
+		`{"error":{"message":"Custom tools with a grammar format are not supported; only free-form text custom tools are accepted. (parameter=tools)","type":"invalid_request_error","param":"tools"}}`,
 		// xAI 422s the type with Rust's own wording (#3392, kongkongklng),
 		// in an error body and bare, as magpie reads it off a reply's words
 		`{"error":{"message":"xAI: Failed to deserialize the JSON body into the target type: tools[6].type: unknown variant ` + "`custom`" + `, expected one of ` + "`function`" + `, ` + "`web_search`" + `","type":"invalid_request_error"}}`,
@@ -220,7 +313,8 @@ func TestCustomToolRefusalWordings(t *testing.T) {
 		`{"error":{"message":"Invalid schema for function 'exec': 'input' is required"}}`,
 		`{"error":{"message":"tools[0].function.strict is not supported"}}`,
 		`{"error":{"message":"Insufficient Balance"}}`,
-		// a variant other than the type itself says nothing of custom tools
+		// another parameter is not supported, the custom tools taken as sent
+		`{"error":{"message":"custom tools are supported; response format is not supported"}}`,
 		`{"error":{"message":"tools[2].type: unknown variant ` + "`web_search_2025`" + `"}}`,
 	} {
 		if customToolRefusal.Match([]byte(b)) {
